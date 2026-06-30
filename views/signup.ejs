@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>Sign Up | Campus Crumbs</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="page">
+    <section class="card small-card">
+      <h1>Join Campus Crumbs</h1>
+      <p class="subtext">Make an account to start posting.</p>
+
+      <% if (error) { %>
+        <p class="error"><%= error %></p>
+      <% } %>
+
+      <form action="/signup" method="POST">
+        <label>User ID</label>
+        <input type="text" name="user_id" required>
+
+        <label>Password</label>
+        <input type="password" name="password" required>
+
+        <label>Name</label>
+        <input type="text" name="name" required>
+
+        <button type="submit">Sign Up</button>
+      </form>
+
+      <p class="bottom-link">
+        Already have an account? <a href="/signin">Sign in</a>
+      </p>
+    </section>
+  </main>
+</body>
+</html>

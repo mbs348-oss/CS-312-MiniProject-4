@@ -1,227 +1,319 @@
 const express = require("express");
 const session = require("express-session");
 const path = require("path");
+const fs = require("fs");
 require("dotenv").config();
 
 const db = require("./db");
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
-// basic app setup
-app.set("view engine", "ejs");
-app.set("views", path.join(__dirname, "views"));
+app.use(express.json());
 
-app.use(express.urlencoded({ extended: true }));
-app.use(express.static(path.join(__dirname, "public")));
-
-// keeps login active
+// Keep users signed in
 app.use(
   session({
-    secret: process.env.SESSION_SECRET || "simpleSecret",
+    secret: process.env.SESSION_SECRET || "blogSecret",
     resave: false,
-    saveUninitialized: false
+    saveUninitialized: false,
+    cookie: {
+      sameSite: "lax"
+    }
   })
 );
 
-// sends user info to every page
-app.use((req, res, next) => {
-  res.locals.user = req.session.user || null;
-  next();
-});
-
-// login checker
-function mustBeSignedIn(req, res, next) {
+// Stop guests from using private routes
+function requireLogin(req, res, next) {
   if (!req.session.user) {
-    return res.redirect("/signin");
+    return res.status(401).json({
+      error: "Please sign in first."
+    });
   }
 
   next();
 }
 
-// homepage / blog feed
-app.get("/", mustBeSignedIn, async (req, res) => {
-  try {
-    const posts = await db.query(
-      "SELECT * FROM blogs ORDER BY date_created DESC"
-    );
-
-    res.render("index", {
-      blogs: posts.rows
-    });
-  } catch (error) {
-    console.log(error);
-    res.send("Something went wrong loading the blog feed.");
-  }
-});
-
-// signup page
-app.get("/signup", (req, res) => {
-  res.render("signup", {
-    error: null
+// Check the current session
+app.get("/api/session", (req, res) => {
+  res.json({
+    user: req.session.user || null
   });
 });
 
-// signup form
-app.post("/signup", async (req, res) => {
+// Create an account
+app.post("/api/signup", async (req, res) => {
   const { user_id, password, name } = req.body;
 
+  if (!user_id?.trim() || !password || !name?.trim()) {
+    return res.status(400).json({
+      error: "Please complete every field."
+    });
+  }
+
   try {
-    const taken = await db.query(
+    const foundUser = await db.query(
       "SELECT user_id FROM users WHERE user_id = $1",
-      [user_id]
+      [user_id.trim()]
     );
 
-    if (taken.rows.length > 0) {
-      return res.render("signup", {
-        error: "That user ID is already being used."
+    if (foundUser.rows.length > 0) {
+      return res.status(409).json({
+        error: "That user ID is already taken."
       });
     }
 
     await db.query(
-      "INSERT INTO users (user_id, password, name) VALUES ($1, $2, $3)",
-      [user_id, password, name]
+      `INSERT INTO users (user_id, password, name)
+       VALUES ($1, $2, $3)`,
+      [user_id.trim(), password, name.trim()]
     );
 
-    res.redirect("/signin");
+    res.status(201).json({
+      message: "Account created."
+    });
   } catch (error) {
-    console.log(error);
-    res.send("Something went wrong while signing up.");
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not create the account."
+    });
   }
 });
 
-// signin page
-app.get("/signin", (req, res) => {
-  res.render("signin", {
-    error: null
-  });
-});
-
-// signin form
-app.post("/signin", async (req, res) => {
+// Sign in
+app.post("/api/signin", async (req, res) => {
   const { user_id, password } = req.body;
 
+  if (!user_id?.trim() || !password) {
+    return res.status(400).json({
+      error: "Enter your user ID and password."
+    });
+  }
+
   try {
-    const account = await db.query(
-      "SELECT * FROM users WHERE user_id = $1 AND password = $2",
-      [user_id, password]
+    const result = await db.query(
+      `SELECT user_id, name
+       FROM users
+       WHERE user_id = $1 AND password = $2`,
+      [user_id.trim(), password]
     );
 
-    if (account.rows.length === 0) {
-      return res.render("signin", {
+    if (result.rows.length === 0) {
+      return res.status(401).json({
         error: "That login does not match."
       });
     }
 
-    // save user in session
-    req.session.user = {
-      user_id: account.rows[0].user_id,
-      name: account.rows[0].name
-    };
+    req.session.user = result.rows[0];
 
-    res.redirect("/");
+    res.json({
+      user: req.session.user
+    });
   } catch (error) {
-    console.log(error);
-    res.send("Something went wrong while signing in.");
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not sign in."
+    });
   }
 });
 
-// logout
-app.post("/logout", (req, res) => {
+// Sign out
+app.post("/api/logout", (req, res) => {
   req.session.destroy(() => {
-    res.redirect("/signin");
+    res.clearCookie("connect.sid");
+
+    res.json({
+      message: "Signed out."
+    });
   });
 });
 
-// create a post
-app.post("/blogs", mustBeSignedIn, async (req, res) => {
-  const { title, body } = req.body;
-  const currentUser = req.session.user;
-
+// Get every blog post
+app.get("/api/blogs", requireLogin, async (req, res) => {
   try {
-    await db.query(
-      `INSERT INTO blogs (creator_name, creator_user_id, title, body)
-       VALUES ($1, $2, $3, $4)`,
-      [currentUser.name, currentUser.user_id, title, body]
+    const result = await db.query(
+      "SELECT * FROM blogs ORDER BY date_created DESC"
     );
 
-    res.redirect("/");
+    const blogs = result.rows.map((blog) => ({
+      ...blog,
+      canEdit:
+        blog.creator_user_id === req.session.user.user_id
+    }));
+
+    res.json({ blogs });
   } catch (error) {
-    console.log(error);
-    res.send("Something went wrong creating the post.");
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not load the posts."
+    });
   }
 });
 
-// open edit page
-app.get("/blogs/:id/edit", mustBeSignedIn, async (req, res) => {
-  const blogId = req.params.id;
-  const currentUser = req.session.user;
+// Create a blog post
+app.post("/api/blogs", requireLogin, async (req, res) => {
+  const { title, body } = req.body;
+  const user = req.session.user;
+
+  if (!title?.trim() || !body?.trim()) {
+    return res.status(400).json({
+      error: "Add a title and body."
+    });
+  }
 
   try {
-    const post = await db.query(
-      "SELECT * FROM blogs WHERE blog_id = $1",
-      [blogId]
+    const result = await db.query(
+      `INSERT INTO blogs
+       (creator_name, creator_user_id, title, body)
+       VALUES ($1, $2, $3, $4)
+       RETURNING *`,
+      [
+        user.name,
+        user.user_id,
+        title.trim(),
+        body.trim()
+      ]
     );
 
-    if (post.rows.length === 0) {
-      return res.send("Post not found.");
-    }
-
-    const selectedPost = post.rows[0];
-
-    // only owner can edit
-    if (selectedPost.creator_user_id !== currentUser.user_id) {
-      return res.send("You can only edit posts you created.");
-    }
-
-    res.render("edit", {
-      blog: selectedPost
+    res.status(201).json({
+      blog: {
+        ...result.rows[0],
+        canEdit: true
+      }
     });
   } catch (error) {
-    console.log(error);
-    res.send("Something went wrong opening the edit page.");
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not create the post."
+    });
   }
 });
 
-// save edit
-app.post("/blogs/:id/edit", mustBeSignedIn, async (req, res) => {
-  const blogId = req.params.id;
+// Update an owned post
+app.put("/api/blogs/:id", requireLogin, async (req, res) => {
   const { title, body } = req.body;
-  const currentUser = req.session.user;
+
+  if (!title?.trim() || !body?.trim()) {
+    return res.status(400).json({
+      error: "Add a title and body."
+    });
+  }
 
   try {
-    await db.query(
+    const result = await db.query(
       `UPDATE blogs
        SET title = $1, body = $2
-       WHERE blog_id = $3 AND creator_user_id = $4`,
-      [title, body, blogId, currentUser.user_id]
+       WHERE blog_id = $3
+       AND creator_user_id = $4
+       RETURNING *`,
+      [
+        title.trim(),
+        body.trim(),
+        req.params.id,
+        req.session.user.user_id
+      ]
     );
 
-    res.redirect("/");
+    if (result.rows.length === 0) {
+      return res.status(403).json({
+        error: "You can only edit your own posts."
+      });
+    }
+
+    res.json({
+      blog: {
+        ...result.rows[0],
+        canEdit: true
+      }
+    });
   } catch (error) {
-    console.log(error);
-    res.send("Something went wrong saving the edit.");
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not update the post."
+    });
   }
 });
 
-// delete post
-app.post("/blogs/:id/delete", mustBeSignedIn, async (req, res) => {
-  const blogId = req.params.id;
-  const currentUser = req.session.user;
-
+// Delete an owned post
+app.delete("/api/blogs/:id", requireLogin, async (req, res) => {
   try {
-    await db.query(
-      "DELETE FROM blogs WHERE blog_id = $1 AND creator_user_id = $2",
-      [blogId, currentUser.user_id]
+    const result = await db.query(
+      `DELETE FROM blogs
+       WHERE blog_id = $1
+       AND creator_user_id = $2
+       RETURNING blog_id`,
+      [
+        req.params.id,
+        req.session.user.user_id
+      ]
     );
 
-    res.redirect("/");
+    if (result.rows.length === 0) {
+      return res.status(403).json({
+        error: "You can only delete your own posts."
+      });
+    }
+
+    res.json({
+      message: "Post deleted."
+    });
   } catch (error) {
-    console.log(error);
-    res.send("Something went wrong deleting the post.");
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not delete the post."
+    });
   }
 });
+
+// Get profile and personal posts
+app.get("/api/profile", requireLogin, async (req, res) => {
+  try {
+    const result = await db.query(
+      `SELECT * FROM blogs
+       WHERE creator_user_id = $1
+       ORDER BY date_created DESC`,
+      [req.session.user.user_id]
+    );
+
+    res.json({
+      user: req.session.user,
+      blogs: result.rows
+    });
+  } catch (error) {
+    console.error(error);
+
+    res.status(500).json({
+      error: "Could not load the profile."
+    });
+  }
+});
+
+// Use the React build after npm run build
+const clientBuild = path.join(__dirname, "client", "dist");
+
+if (fs.existsSync(clientBuild)) {
+  app.use(express.static(clientBuild));
+
+  app.use((req, res, next) => {
+    if (
+      req.method === "GET" &&
+      !req.path.startsWith("/api")
+    ) {
+      return res.sendFile(
+        path.join(clientBuild, "index.html")
+      );
+    }
+
+    next();
+  });
+}
 
 app.listen(PORT, () => {
-  console.log(`Blog app is live at http://localhost:${PORT}`);
+  console.log(`Backend running at http://localhost:${PORT}`);
 });
